@@ -3,7 +3,13 @@
 -- ARGV[1] : MAX BUCKET CAPACITY (UNITS)
 -- ARGV[2] : LEAK RATE (UNITS DRAINED PER SECOND)
 -- ARGV[3] : WATER UNITS ADDED BY THIS REQUEST (DEFAULT 1)
--- RETURNS : {ALLOWED (1 OR 0), REMAINING_CAPACITY}
+-- RETURNS : {ALLOWED (1 OR 0), REMAINING, LIMIT, RESET_AFTER_MS}
+--           RESET_AFTER_MS IS THE TIME UNTIL THE BUCKET IS EMPTY AGAIN.
+--
+-- NOTE: THE POLICING VARIANT IS ALGEBRAICALLY EQUIVALENT TO A TOKEN BUCKET
+-- WITH THE SAME CAPACITY AND RATE (WATER = CAPACITY - TOKENS). IT IS KEPT AS
+-- A SEPARATE IMPLEMENTATION DELIBERATELY: THE BENCHMARK USES IT TO VALIDATE
+-- THAT THE HARNESS REPORTS THE EQUIVALENCE RATHER THAN HIDING IT IN NOISE.
 
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
@@ -40,4 +46,7 @@ redis.call('HSET', key, 'water', water, 'last_leak', now)
 local ttl = math.ceil((capacity / leak_rate) * 2)
 redis.call('EXPIRE', key, math.max(1, ttl))
 
-return {allowed, math.floor(capacity - water)}
+local reset_ms = math.ceil((water / leak_rate) * 1000)
+if reset_ms < 0 then reset_ms = 0 end
+
+return {allowed, math.floor(capacity - water), capacity, reset_ms}

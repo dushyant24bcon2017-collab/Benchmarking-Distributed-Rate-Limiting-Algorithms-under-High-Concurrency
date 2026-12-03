@@ -3,7 +3,8 @@
 -- ARGV[1] : MAX BUCKET CAPACITY (TOKENS)
 -- ARGV[2] : REFILL RATE (TOKENS PER SECOND)
 -- ARGV[3] : TOKENS REQUESTED FOR THIS CALL (DEFAULT 1)
--- RETURNS : {ALLOWED (1 OR 0), REMAINING_TOKENS}
+-- RETURNS : {ALLOWED (1 OR 0), REMAINING, LIMIT, RESET_AFTER_MS}
+--           RESET_AFTER_MS IS THE TIME UNTIL THE BUCKET IS FULL AGAIN.
 
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
@@ -40,4 +41,7 @@ redis.call('HSET', key, 'tokens', tokens, 'last_refill', now)
 local ttl = math.ceil((capacity / refill_rate) * 2)
 redis.call('EXPIRE', key, math.max(1, ttl))
 
-return {allowed, math.floor(tokens)}
+local reset_ms = math.ceil(((capacity - tokens) / refill_rate) * 1000)
+if reset_ms < 0 then reset_ms = 0 end
+
+return {allowed, math.floor(tokens), capacity, reset_ms}

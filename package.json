@@ -2,11 +2,21 @@
   "name": "rate-limiter-benchmark",
   "version": "1.0.0",
   "private": true,
+  "description": "Benchmark harness for Redis-backed rate limiting algorithms: atomicity, memory footprint and latency overhead.",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/gateway.js",
     "dev": "tsx src/gateway.ts",
-    "profile": "tsx src/memoryProfiler.ts"
+    "typecheck": "tsc --noEmit",
+    "profile": "tsx src/memoryProfiler.ts",
+    "seed": "tsx scripts/seed/seedMemory.ts",
+    "atomicity": "tsx scripts/atomicity/burst.ts",
+    "accuracy": "tsx scripts/accuracy/boundary.ts",
+    "bench:latency": "tsx scripts/bench/runLatency.ts",
+    "bench:memory": "tsx scripts/bench/runMemory.ts"
   },
   "dependencies": {
     "fastify": "^5.12.8",

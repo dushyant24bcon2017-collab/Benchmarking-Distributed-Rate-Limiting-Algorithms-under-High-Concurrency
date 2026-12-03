@@ -1,41 +1,48 @@
 import Redis from 'ioredis';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import {
+  buildScriptArgs,
+  keyFor,
+  RateLimitAlgorithm,
+} from './limits.js';
 
-export type RateLimitAlgorithm =
-  | 'fixed_window'
-  | 'token_bucket'
-  | 'sliding_log'
-  | 'sliding_counter'
-  | 'gcra';
+export type { RateLimitAlgorithm };
 
 export interface RateLimitResult {
   allowed: boolean;
-  metaValue: number; // REMAINING TOKENS/REQUESTS, OR RETRY_AFTER_MS FOR GCRA
+  remaining: number;
+  limit: number;
+  resetAfterMs: number;
 }
 
 export const redis = new Redis({
   host: process.env.REDIS_HOST || '127.0.0.1',
   port: Number(process.env.REDIS_PORT) || 6379,
+  db: Number(process.env.REDIS_DB) || 0,
   maxRetriesPerRequest: 3,
   enableReadyCheck: true,
+  // Off by default: auto-pipelining changes the latency profile, so it is an
+  // explicit experimental knob rather than a silent optimisation.
+  enableAutoPipelining: process.env.AUTO_PIPELINE === 'true',
 });
 
-const LUA_DIR = path.resolve(process.cwd(), 'scripts', 'lua');
+// Resolved relative to this module so the process can be started from any
+// working directory. Works from both src/ (tsx) and dist/ (compiled).
+const LUA_DIR = path.resolve(__dirname, '..', 'scripts', 'lua');
 
 const SCRIPT_FILES: Record<RateLimitAlgorithm, string> = {
-  fixed_window: 'fixed_window.lua',
-  token_bucket: 'token_bucket.lua',
-  sliding_log: 'sliding_log.lua',
-  sliding_counter: 'sliding_counter.lua',
+  fixed_window: 'fixedwindowcounter.lua',
+  token_bucket: 'tokenbucket.lua',
+  leaky_bucket: 'leakybucket.lua',
+  sliding_log: 'slidingwindowlog.lua',
+  sliding_counter: 'slidingwindowcounter.lua',
   gcra: 'gcra.lua',
 };
 
 const scriptSources = new Map<RateLimitAlgorithm, string>();
 const scriptShas = new Map<RateLimitAlgorithm, string>();
 
-// LOAD ALL LUA SCRIPTS INTO REDIS SCRIPT CACHE AT STARTUP
 export async function loadLuaScripts(): Promise<void> {
   for (const [algo, filename] of Object.entries(SCRIPT_FILES) as [
     RateLimitAlgorithm,
@@ -50,12 +57,19 @@ export async function loadLuaScripts(): Promise<void> {
   }
 }
 
-// EXECUTE THE SELECTED ALGORITHM ATOMICALLY VIA EVALSHA
+async function evalScript(
+  sha: string,
+  key: string,
+  args: (string | number)[]
+): Promise<number[]> {
+  return (await redis.evalsha(sha, 1, key, ...args)) as number[];
+}
+
 export async function checkRateLimit(
   algo: RateLimitAlgorithm,
   clientId: string
 ): Promise<RateLimitResult> {
-  const key = `rl:${algo}:${clientId}`;
+  const key = keyFor(algo, clientId);
   const args = buildScriptArgs(algo);
 
   let sha = scriptShas.get(algo);
@@ -64,20 +78,16 @@ export async function checkRateLimit(
     sha = scriptShas.get(algo)!;
   }
 
-  let rawResult: [number, number];
-
+  let rawResult: number[];
   try {
-    rawResult = (await redis.evalsha(sha, 1, key, ...args)) as [number, number];
+    rawResult = await evalScript(sha, key, args);
   } catch (err: unknown) {
-    // RELOAD SCRIPT AUTOMATICALLY IF FLUSHALL / SCRIPT FLUSH WAS CALLED
     if (err instanceof Error && err.message.includes('NOSCRIPT')) {
+      // Redis restarted or SCRIPT FLUSH ran: reload once and retry.
       const source = scriptSources.get(algo)!;
       const reloadedSha = (await redis.script('LOAD', source)) as string;
       scriptShas.set(algo, reloadedSha);
-      rawResult = (await redis.evalsha(reloadedSha, 1, key, ...args)) as [
-        number,
-        number,
-      ];
+      rawResult = await evalScript(reloadedSha, key, args);
     } else {
       throw err;
     }
@@ -85,32 +95,8 @@ export async function checkRateLimit(
 
   return {
     allowed: Number(rawResult[0]) === 1,
-    metaValue: Number(rawResult[1] ?? 0),
+    remaining: Number(rawResult[1] ?? 0),
+    limit: Number(rawResult[2] ?? 0),
+    resetAfterMs: Number(rawResult[3] ?? 0),
   };
-}
-
-// MAP EACH ALGORITHM TO THE EXACT ARGV ORDER EXPECTED BY ITS LUA SCRIPT
-// ALL CONFIGURED FOR AN EQUIVALENT STEADY-STATE BUDGET OF 100 REQ / 10 SEC (10 RPS)
-function buildScriptArgs(algo: RateLimitAlgorithm): (string | number)[] {
-  switch (algo) {
-    case 'fixed_window':
-      // ARGV[1] = LIMIT, ARGV[2] = WINDOW_SECONDS
-      return [100, 10];
-
-    case 'token_bucket':
-      // ARGV[1] = CAPACITY, ARGV[2] = REFILL_RATE (TOKENS/SEC), ARGV[3] = REQUESTED
-      return [100, 10, 1];
-
-    case 'sliding_log':
-      // ARGV[1] = LIMIT, ARGV[2] = WINDOW_MS, ARGV[3] = UNIQUE_REQUEST_ID
-      return [100, 10000, crypto.randomUUID()];
-
-    case 'sliding_counter':
-      // ARGV[1] = LIMIT, ARGV[2] = WINDOW_SECONDS
-      return [100, 10];
-
-    case 'gcra':
-      // ARGV[1] = RATE, ARGV[2] = PERIOD_SECONDS, ARGV[3] = BURST
-      return [10, 1, 100];
-  }
 }

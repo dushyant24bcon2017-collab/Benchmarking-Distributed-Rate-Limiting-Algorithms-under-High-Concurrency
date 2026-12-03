@@ -1,19 +1,23 @@
 -- ZIPFIAN SKEWED KEY DISTRIBUTION LOAD GENERATOR FOR WRK / WRK2
--- USAGE : wrk -t4 -c100 -d30s -s scripts/wrk/zipfian_keys.lua http://localhost:3000/api/test -- 100000 0.99
+-- USAGE : wrk2 -t4 -c100 -d30s -R10000 -s scripts/wrk/zipfian_keys.lua http://localhost:3000/api/test -- 100000 0.99 token_bucket
 -- ARGS  : ARGV[1] = TOTAL UNIQUE KEYS (DEFAULT: 100000)
 --         ARGV[2] = ZIPF SKEW EXPONENT ALPHA (DEFAULT: 0.99)
+--         ARGV[3] = ALGORITHM NAME SENT AS X-Algorithm (DEFAULT: "" = SERVER DEFAULT)
 
 local threads = {}
 local thread_counter = 0
 
 -- PER-THREAD STATE VARIABLES
-local num_keys = 100000
-local alpha = 0.99
+-- Globals (not locals) so that `thread:get(name)` can read them from the main
+-- thread when done() aggregates across workers.
+algo = ""
+num_keys = 100000
+alpha = 0.99
 local cdf = {}
-local ok_count = 0
-local limited_count = 0
-local other_count = 0
-local top10_hits = 0
+ok_count = 0
+limited_count = 0
+other_count = 0
+top10_hits = 0
 
 -- BUILD NORMALIZED DISCRETE ZIPF CUMULATIVE DISTRIBUTION FUNCTION
 local function build_zipf_cdf(n, skew)
@@ -65,6 +69,9 @@ function init(args)
     if args[2] ~= nil then
         alpha = tonumber(args[2]) or 0.99
     end
+    if args[3] ~= nil then
+        algo = args[3]
+    end
 
     local tid = id or 1
     math.randomseed(os.time() + (tid * 7919))
@@ -81,6 +88,9 @@ function request()
     end
 
     wrk.headers["X-Client-Id"] = "client_" .. key_id
+    if algo ~= "" then
+        wrk.headers["X-Algorithm"] = algo
+    end
     return wrk.format(nil, nil)
 end
 
@@ -113,7 +123,12 @@ function done(summary, latency, requests)
     local top10_pct = total_reqs > 0 and ((total_top10 / total_reqs) * 100) or 0
 
     io.write("\n--- ZIPFIAN WORKLOAD SUMMARY ---\n")
-    io.write(string.format("KEYSPACE / ALPHA: %d / %.2f\n", num_keys, alpha))
+    local t1 = threads[1]
+    local algo_label = t1 and t1:get("algo") or ""
+    local keys_label = t1 and t1:get("num_keys") or num_keys
+    local alpha_label = t1 and t1:get("alpha") or alpha
+    io.write(string.format("ALGORITHM       : %s\n", algo_label ~= "" and algo_label or "server-default"))
+    io.write(string.format("KEYSPACE / ALPHA: %d / %.2f\n", keys_label, alpha_label))
     io.write(string.format("TOP-10 KEY SHARE: %.2f%% (%d reqs)\n", top10_pct, total_top10))
     io.write(string.format("200 OK          : %d\n", total_ok))
     io.write(string.format("429 LIMITED     : %d\n", total_limited))

@@ -1,15 +1,20 @@
 -- UNIFORM KEY DISTRIBUTION LOAD GENERATOR FOR WRK / WRK2
--- USAGE : wrk -t4 -c100 -d30s -s scripts/wrk/uniform_keys.lua http://localhost:3000/api/test -- 100000
+-- USAGE : wrk2 -t4 -c100 -d30s -R10000 -s scripts/wrk/uniform_keys.lua http://localhost:3000/api/test -- 100000 0.99 token_bucket
 -- ARGS  : ARGV[1] = TOTAL UNIQUE KEYS IN KEYSPACE (DEFAULT: 100000)
+--         ARGV[2] = UNUSED FOR UNIFORM (KEPT SO BOTH SCRIPTS SHARE A SIGNATURE)
+--         ARGV[3] = ALGORITHM NAME SENT AS X-Algorithm (DEFAULT: "" = SERVER DEFAULT)
 
 local threads = {}
 local thread_counter = 0
 
 -- PER-THREAD STATE VARIABLES
-local num_keys = 100000
-local ok_count = 0
-local limited_count = 0
-local other_count = 0
+-- These must be globals: wrk's `thread:get(name)` can only read a thread's
+-- globals, so locals would make the cross-thread aggregation in done() see nil.
+algo = ""
+num_keys = 100000
+ok_count = 0
+limited_count = 0
+other_count = 0
 
 -- ASSIGN UNIQUE ID TO EACH WORKER THREAD BEFORE EXECUTION STARTS
 function setup(thread)
@@ -23,6 +28,9 @@ function init(args)
     if args[1] ~= nil then
         num_keys = tonumber(args[1]) or 100000
     end
+    if args[3] ~= nil then
+        algo = args[3]
+    end
 
     -- OFFSET SEED WITH PRIME MULTIPLIER SO THREADS DO NOT GENERATE IDENTICAL SEQUENCES
     local tid = id or 1
@@ -34,6 +42,9 @@ end
 function request()
     local key_id = math.random(1, num_keys)
     wrk.headers["X-Client-Id"] = "client_" .. key_id
+    if algo ~= "" then
+        wrk.headers["X-Algorithm"] = algo
+    end
     return wrk.format(nil, nil)
 end
 
@@ -61,7 +72,11 @@ function done(summary, latency, requests)
     end
 
     io.write("\n--- UNIFORM WORKLOAD SUMMARY ---\n")
-    io.write(string.format("KEYSPACE SIZE   : %d\n", num_keys))
+    local t1 = threads[1]
+    local algo_label = t1 and t1:get("algo") or ""
+    local keys_label = t1 and t1:get("num_keys") or num_keys
+    io.write(string.format("ALGORITHM       : %s\n", algo_label ~= "" and algo_label or "server-default"))
+    io.write(string.format("KEYSPACE SIZE   : %d\n", keys_label))
     io.write(string.format("200 OK          : %d\n", total_ok))
     io.write(string.format("429 LIMITED     : %d\n", total_limited))
     io.write(string.format("OTHER STATUSES  : %d\n", total_other))

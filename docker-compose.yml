@@ -1,0 +1,20 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    container_name: rl-bench-redis
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./docker/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    # Published to loopback only: the admin endpoints and the unauthenticated
+    # Redis instance must never be reachable from the network.
+    ports:
+      - "127.0.0.1:6379:6379"
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
